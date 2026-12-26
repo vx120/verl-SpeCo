@@ -1,0 +1,25 @@
+# python -m verl_speco.linearspec_tq run --tq-config verl_speco/config/linearspec_tq.yaml
+#   --target-model /models/Qwen3.5 --target-id IMMUTABLE_REVISION
+#   --data documents.pt --producer-device cuda:0 --device cuda
+#   --nproc-per-node 2 --output-dir /checkpoints/linearspec
+# Requires a running Ray cluster and the linearspec,transfer-queue extras.
+# Documents are a weights-only torch file containing separate 1D LongTensors.
+enable: true
+package_version: "0.1.10"
+# Use a fresh run_id for each producer invocation, including checkpoint resume.
+run_id: linearspec-run-001
+partition_id: speco_linearspec_features
+ray:
+  address: auto
+  namespace: speco-linearspec
+io_timeout_seconds: 30
+# Includes teacher load, ridge initialization, and waits under backpressure.
+connect_timeout_seconds: 600
+poll_interval_seconds: 0.1
+controller:
+  polling_mode: true
+backend:
+  storage_backend: SimpleStorage
+  SimpleStorage:
+    total_storage_size: 128
+    num_data_storage_units: 2

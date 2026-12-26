@@ -358,6 +358,7 @@ def put_sample(
     tensor_dict: dict,
     *,
     tag: Optional[dict] = None,
+    bounded: bool = False,
 ) -> None:
     """Store a dict of CPU tensors under ``key`` in the SPECO TQ partition.
 
@@ -365,6 +366,7 @@ def put_sample(
     are dropped. Raises if TQ is enabled but the call fails -- never silently
     degrades, so a transport failure surfaces immediately rather than dropping
     a sample.
+    ``bounded=True`` uses the configured io_timeout_seconds for the write.
     """
 
     if not is_transfer_queue_enabled():
@@ -376,7 +378,12 @@ def put_sample(
     # Pass a plain single-sample dict of columns. TQ's kv_put adds its required
     # batch dimension internally; constructing a scalar TensorDict here would be
     # incorrect. (Exact kwarg names verified against TQ 0.1.10 on first run.)
-    tq.kv_put(
+    writer = (
+        (lambda **kwargs: _bounded_kv_call("kv_put", **kwargs))
+        if bounded
+        else tq.kv_put
+    )
+    writer(
         key=key,
         partition_id=_partition_id(),
         fields=payload,
