@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 
@@ -90,6 +91,11 @@ def produce(args, *, transport=None):
         torch.set_num_threads(args.threads)
         torch.manual_seed(args.seed)
         dtype, device = getattr(torch, args.dtype), torch.device(args.producer_device)
+        export_dirs = getattr(args, "vllm_export_dirs", None)
+        if export_dirs and device.type != "cpu":
+            raise ValueError(
+                "vLLM producer initialization must use --producer-device cpu"
+            )
         teacher, target_id, docs = load_teacher_data(args, device, dtype)
         model = LinearSpecModel.from_target(
             teacher,
@@ -97,12 +103,38 @@ def produce(args, *, transport=None):
             block_size=args.block_size,
             entry_rank=args.entry_rank,
             head_rank=args.head_rank,
+            inherit_target_weights=not getattr(args, "no_target_inheritance", False),
+            inherited_lr_scale=getattr(args, "inherited_lr_scale", 0.1),
         )
 
+        exporter = None
+        if export_dirs:
+            from verl_speco.linearspec_vllm import ExportClient
+
+            exporter = ExportClient(export_dirs, target_id)
+
         def example(index):
+            if exporter:
+                doc = docs[index % len(docs)]
+                generator = torch.Generator().manual_seed(args.seed + index)
+                anchor = int(
+                    torch.randint(
+                        1, len(doc) - args.block_size + 1, (), generator=generator
+                    )
+                )
+                if getattr(args, "baseline", False):
+                    return exporter.baseline(doc, anchor, args.block_size, index)
+                return exporter.example(
+                    doc,
+                    anchor,
+                    args.block_size,
+                    index,
+                    model.target_config,
+                    teacher.lm_head.weight,
+                )
             return replay_example(teacher, docs, index, args, target_id, device)
 
-        if args.ridge_samples:
+        if args.ridge_samples and not getattr(args, "baseline", False):
             features, targets = [], []
             for index in range(args.ridge_samples):
                 item = example(index)
@@ -123,16 +155,21 @@ def produce(args, *, transport=None):
             world_size=args.world_size,
             ridge_samples=args.ridge_samples,
         )
+        if exporter:
+            contract["producer_backend"] = "vllm-prefill-snapshot-v1"
+        if getattr(args, "baseline", False):
+            contract["algorithm"] = "dspark-gqa"
         start, end = 0, min(args.steps, args.stop_after or args.steps)
         if args.resume:
             saved = torch.load(
                 Path(args.resume) / "training.pt", map_location="cpu", weights_only=True
             )
-            if saved["plan"].get("tq_contract") != contract:
+            if saved.get("plan", {}).get("tq_contract") != contract:
                 raise ValueError(
                     "LinearSpec resume producer contract/dataset/target mismatch"
                 )
             start = saved["step"]
+            del saved
         if not 0 <= start <= end:
             raise ValueError("Invalid producer resume/stop range")
         manifest = dict(
@@ -152,15 +189,43 @@ def produce(args, *, transport=None):
             # Reserve a complete DP step: a smaller byte/count window would
             # deadlock ranks waiting for inputs while the producer waits for ack.
             records = []
-            for index in range(step * args.world_size, (step + 1) * args.world_size):
-                record = encode_example(
-                    example(index),
-                    model=model,
-                    run_id=source.run_id,
-                    index=index,
-                    document_id=index % len(docs),
-                    contract=contract,
-                )
+            indices = list(range(step * args.world_size, (step + 1) * args.world_size))
+            if exporter and len(export_dirs) > 1:
+                with ThreadPoolExecutor(
+                    max_workers=min(args.world_size, len(export_dirs))
+                ) as pool:
+                    items = list(pool.map(example, indices))
+            else:
+                items = [example(index) for index in indices]
+            for index, item in zip(indices, items, strict=True):
+                if getattr(args, "baseline", False):
+                    from verl_speco.transport.linearspec_protocol import (
+                        record_key,
+                        fingerprint,
+                    )
+
+                    fields = {
+                        name: torch.empty(value.shape, dtype=value.dtype).copy_(value)
+                        for name, value in item.items()
+                    }
+                    record = (
+                        record_key(source.run_id, index),
+                        fields,
+                        dict(
+                            sequence_no=index,
+                            contract=fingerprint(contract),
+                            algorithm="dspark-gqa",
+                        ),
+                    )
+                else:
+                    record = encode_example(
+                        item,
+                        model=model,
+                        run_id=source.run_id,
+                        index=index,
+                        document_id=index % len(docs),
+                        contract=contract,
+                    )
                 record[2]["nbytes"] = sum(
                     x.numel() * x.element_size() for x in record[1].values()
                 )
@@ -273,6 +338,13 @@ def pipeline_commands(args):
     ]
     if args.resume:
         shared.extend(["--resume", args.resume])
+    if getattr(args, "no_target_inheritance", False):
+        shared.append("--no-target-inheritance")
+    if getattr(args, "baseline", False):
+        shared.append("--baseline")
+    shared.extend(
+        ["--inherited-lr-scale", str(getattr(args, "inherited_lr_scale", 0.1))]
+    )
     if args.stop_after is not None:
         shared.extend(["--stop-after", str(args.stop_after)])
     producer = [
@@ -305,6 +377,8 @@ def pipeline_commands(args):
         )
     if args.tiny and args.target_id:
         producer.extend(["--target-id", args.target_id])
+    if getattr(args, "vllm_export_dirs", None):
+        producer.extend(["--vllm-export-dirs", *args.vllm_export_dirs])
     consumer = [sys.executable]
     consumer.extend(
         [
@@ -321,6 +395,8 @@ def pipeline_commands(args):
             str(args.lr),
             "--warmup-steps",
             str(args.warmup_steps),
+            "--save-interval",
+            str(getattr(args, "save_interval", 1000)),
         ]
     )
     return producer, consumer
@@ -350,6 +426,12 @@ def run_pipeline(args):
         )
         return
     processes = []
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def terminate_pipeline(*_):
+        raise SystemExit(128 + signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, terminate_pipeline)
 
     def launch(command):
         # Separate process groups allow teardown of torchrun and its ranks.
@@ -406,17 +488,19 @@ def run_pipeline(args):
                 time.sleep(0.2)
     finally:
         for process in reversed(processes):
-            if process.poll() is None:
-                if os.name == "posix":
+            if os.name == "posix":
+                try:
                     os.killpg(process.pid, signal.SIGTERM)
-                else:
-                    # Stop only this pipeline's process tree, including DDP ranks.
-                    subprocess.run(
-                        ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                    )
+                except ProcessLookupError:
+                    pass
+            elif process.poll() is None:
+                # Stop only this pipeline's process tree, including DDP ranks.
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
         for process in reversed(processes):
             try:
                 process.wait(timeout=10)
@@ -426,6 +510,7 @@ def run_pipeline(args):
                 else:
                     process.kill()
                 process.wait(timeout=10)
+        signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def main(argv=None):
@@ -436,15 +521,37 @@ def main(argv=None):
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--target-model")
     parser.add_argument("--target-id")
+    parser.add_argument(
+        "--vllm-export-dirs",
+        nargs="+",
+        help="Dedicated TP=1 export replica directories",
+    )
+    parser.add_argument(
+        "--baseline",
+        action="store_true",
+        help="Train existing DSpark/GQA using native vLLM hidden states",
+    )
     parser.add_argument("--data")
     parser.add_argument("--init-draft")
     parser.add_argument("--output-dir")
     parser.add_argument("--resume")
+    parser.add_argument("--save-interval", type=int, default=1000)
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--stop-after", type=int)
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--entry-rank", type=int, default=256)
     parser.add_argument("--head-rank", type=int, default=256)
+    parser.add_argument(
+        "--no-target-inheritance",
+        action="store_true",
+        help="Randomize trainable backbone; preserve frozen target/prefix-KV interfaces",
+    )
+    parser.add_argument(
+        "--inherited-lr-scale",
+        type=float,
+        default=0.1,
+        help="Inherited backbone LR multiplier; use 1 for equal-LR ablations",
+    )
     parser.add_argument("--ridge-samples", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--warmup-steps", type=int, default=0)
@@ -471,6 +578,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.role == "owner":
         return owner(args.tq_config, args.ready_file)
+    if args.baseline and not args.vllm_export_dirs:
+        parser.error("--baseline requires --vllm-export-dirs")
     if args.tiny == bool(args.target_model) or (
         not args.tiny and (not args.target_id or not args.data)
     ):
@@ -511,8 +620,12 @@ def main(argv=None):
         )
     if args.stop_after is not None and args.stop_after < 1:
         parser.error("--stop-after must be positive")
+    if args.save_interval < 0:
+        parser.error("--save-interval must be nonnegative")
     if not 0 <= args.warmup_steps < args.steps or args.lr <= 0:
         parser.error("Invalid warmup/learning rate")
+    if not 0 < args.inherited_lr_scale <= 1:
+        parser.error("--inherited-lr-scale must be in (0, 1]")
     return run_pipeline(args) if args.role == "run" else produce(args)
 
 

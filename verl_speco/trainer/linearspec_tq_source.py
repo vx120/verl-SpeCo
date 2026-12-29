@@ -159,6 +159,16 @@ class LinearSpecTQSource:
         for name in ("block_size", "entry_rank", "head_rank"):
             if contract["model_config"].get(name) != getattr(args, name):
                 raise ValueError(f"LinearSpec producer/consumer {name} mismatch")
+        expected_inheritance = not getattr(args, "no_target_inheritance", False)
+        if (
+            contract["model_config"].get("inherit_target_weights", True)
+            != expected_inheritance
+        ):
+            raise ValueError("LinearSpec producer/consumer inheritance mismatch")
+        if contract["model_config"].get("inherited_lr_scale", 0.1) != getattr(
+            args, "inherited_lr_scale", 0.1
+        ):
+            raise ValueError("LinearSpec producer/consumer inherited LR scale mismatch")
         if args.target_id and contract["model_config"]["target_id"] != args.target_id:
             raise ValueError("LinearSpec target revision mismatch")
 

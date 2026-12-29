@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from verl_speco.backends.block_metrics import block_acceptance_counts as _block_acceptance_counts
+
 import logging
 import glob
 import json
@@ -25,7 +27,6 @@ from torch.utils.checkpoint import checkpoint
 from safetensors import safe_open
 from transformers import AutoConfig
 
-from verl.utils.device import get_device_id, get_device_name
 from verl_speco.backends.dpace_loss import dpace_position_weights
 from verl_speco.backends.lk_loss import (
     adaptive_hybrid_loss_components,
@@ -52,7 +53,6 @@ from verl_speco.trainer.checkpoint import log_drafter_checkpoint_step
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
-device_name = get_device_name()
 
 
 class _SyncedTargetHead(nn.Module):
@@ -64,36 +64,6 @@ class _SyncedTargetHead(nn.Module):
         return self.fc(hidden_states)
 
 
-def _block_acceptance_counts(
-    block_correct: torch.Tensor, block_scored: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Accepted draft tokens summed over blocks, and the number of scored blocks.
-
-    A greedy verifier takes a drafted block prefix and rejects everything from
-    the first mismatch onward, so position ``k`` only counts when ``0..k`` are
-    all correct. That is a prefix property, and it cannot be recovered from the
-    per-position marginal accuracies, which count each position independently.
-
-    Both arguments cover the **drafted** positions only, shaped
-    ``[bsz, n_blocks, n_drafted]``. Callers own that slicing because the block
-    layouts differ: DFlash keeps an unscored anchor at column 0 and must drop
-    it, while Domino and DSpark build shifted labels where every column is a
-    real prediction. Slicing inside here would silently discard their first
-    drafted token and, worse, stop a wrong first token from truncating the
-    block, which is the exact failure the metric exists to catch.
-
-    ``block_scored`` must be the same mask the correctness was computed under,
-    so that an unscored position reads as "no more prefix" rather than as a
-    mismatch. Unscored positions terminate the prefix, because nothing beyond
-    the supervised region can be counted as accepted.
-
-    Returned as a sum and a count rather than a mean so the two reduce correctly
-    across microbatches and across ranks. ``cumsum`` rather than ``cumprod``
-    because it is the more broadly supported primitive across backends.
-    """
-    broken = (~(block_correct & block_scored)).cumsum(dim=-1)
-    accepted = (broken == 0).sum(dim=-1)
-    return accepted.sum().float(), block_scored.any(dim=-1).sum().float()
 
 
 def _create_dflash_mask_mod(
@@ -2059,6 +2029,9 @@ class DFlashTrainerBackend:
         ), drafter_config
 
     def _build_target_lm_head(self, target_model_path: str, target_hf_config=None):
+        from verl.utils.device import get_device_id, get_device_name
+
+        device_name = get_device_name()
         target_device = (
             torch.device(f"{device_name}:{get_device_id()}")
             if device_name != "cpu"

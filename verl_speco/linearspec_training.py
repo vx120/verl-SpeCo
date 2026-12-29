@@ -12,8 +12,6 @@ committed-prefix records from verl_speco.linearspec_tq without a teacher.
 """
 
 import argparse
-import json
-import math
 import os
 import sys
 import tempfile
@@ -134,6 +132,12 @@ def main(argv=None):
         "--data", help="weights-only torch file: list of 1D document token IDs"
     )
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument(
+        "--save-interval",
+        type=int,
+        default=1000,
+        help="Periodic checkpoint steps; 0 disables",
+    )
     parser.add_argument("--resume", help="Directory containing model and training.pt")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--dtype", choices=["float32", "bfloat16"], default="float32")
@@ -147,6 +151,18 @@ def main(argv=None):
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--entry-rank", type=int, default=256)
     parser.add_argument("--head-rank", type=int, default=256)
+    parser.add_argument("--baseline", action="store_true")
+    parser.add_argument(
+        "--no-target-inheritance",
+        action="store_true",
+        help="Randomize trainable backbone; preserve frozen target/prefix-KV interfaces",
+    )
+    parser.add_argument(
+        "--inherited-lr-scale",
+        type=float,
+        default=0.1,
+        help="Inherited backbone LR multiplier; use 1 for equal-LR ablations",
+    )
     parser.add_argument(
         "--ridge-samples",
         type=int,
@@ -168,6 +184,12 @@ def main(argv=None):
         help="DDP rendezvous; file:// works on Windows Gloo",
     )
     args = parser.parse_args(argv)
+    if args.baseline and not args.tq_config:
+        parser.error("--baseline requires native TQ input")
+    if args.save_interval < 0:
+        parser.error("--save-interval must be nonnegative")
+    if args.stop_after is not None and args.stop_after < 1:
+        parser.error("--stop-after must be positive")
     if args.nproc_per_node < 1 or args.threads < 1:
         parser.error("Rank/thread counts must be positive")
     if (
@@ -179,6 +201,8 @@ def main(argv=None):
         parser.error("Use positive steps, block-size>=2 and ridge-samples=0 or >=2")
     if not 0 <= args.warmup_steps < args.steps or args.lr <= 0:
         parser.error("Invalid warmup/learning rate")
+    if not 0 < args.inherited_lr_scale <= 1:
+        parser.error("--inherited-lr-scale must be in (0, 1]")
     if args.tq_config and not args.init_draft:
         parser.error("--tq-config requires --init-draft")
     if not args.tq_config and not args.tiny and (not args.target_id or not args.data):
@@ -227,14 +251,22 @@ def main(argv=None):
             stream.connect()
             contract = stream.manifest()
             stream.validate_training(args, world, contract)
-            model = LinearSpecModel.from_pretrained(
-                args.init_draft, device=device, dtype=dtype
-            )
-            stream.validate_model(model, args.init_draft, contract)
-            data_sha256 = contract["data_sha256"]
+            if args.baseline:
+                from verl_speco.linearspec_baseline import build_baseline
 
-            def example(index):
-                return stream.example(index, model=model, device=device)
+                model, backend, example = build_baseline(
+                    args, stream, contract, device, dtype
+                )
+            else:
+                model = LinearSpecModel.from_pretrained(
+                    args.init_draft, device=device, dtype=dtype
+                )
+                stream.validate_model(model, args.init_draft, contract)
+
+                def example(index):
+                    return stream.example(index, model=model, device=device)
+
+            data_sha256 = contract["data_sha256"]
         else:
             teacher, target_id, docs = load_teacher_data(args, device, dtype)
             model = LinearSpecModel.from_target(
@@ -243,6 +275,8 @@ def main(argv=None):
                 block_size=args.block_size,
                 entry_rank=args.entry_rank,
                 head_rank=args.head_rank,
+                inherit_target_weights=not args.no_target_inheritance,
+                inherited_lr_scale=args.inherited_lr_scale,
             )
             data_sha256 = document_digest(docs)
 
@@ -258,117 +292,39 @@ def main(argv=None):
                 )
                 targets.append(item["entry_targets"])
             model.entry.fit(torch.cat(features), torch.cat(targets))
-        optimizer = torch.optim.AdamW(model.parameter_groups(args.lr))
+        from verl_speco.trainer.export_trainer import ExportTrainer, training_plan
 
-        def schedule(step):
-            if step < args.warmup_steps:
-                return (step + 1) / args.warmup_steps
-            progress = (step - args.warmup_steps) / (args.steps - args.warmup_steps)
-            return 0.5 * (1 + math.cos(math.pi * min(progress, 1.0)))
+        groups = None
+        if not args.baseline:
+            from verl_speco.backends.linearspec_trainer_backend import (
+                LinearSpecTrainerBackend,
+            )
 
-        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
-        plan = dict(
-            config=asdict(model.config),
-            world_size=world,
-            steps=args.steps,
-            warmup_steps=args.warmup_steps,
-            lr=args.lr,
-            seed=args.seed,
-            dtype=args.dtype,
-            ridge_samples=args.ridge_samples,
+            backend = LinearSpecTrainerBackend()
+            groups = model.parameter_groups(args.lr)
+            for group in groups:
+                group["group_name"] = group["name"]
+        plan = training_plan(
+            args,
+            world,
+            contract["model_config"] if args.baseline else asdict(model.config),
+            data_sha256,
+            contract if stream is not None else None,
         )
-        plan["data_sha256"] = data_sha256
-        if stream is not None:
-            plan["tq_contract"] = contract
-        start = 0
-        if args.resume:
-            saved = torch.load(
-                Path(args.resume) / "training.pt", map_location="cpu", weights_only=True
-            )
-            if saved["plan"] != plan:
-                raise ValueError("Resume training plan/target/dataset mismatch")
-            restored = LinearSpecModel.from_pretrained(
-                args.resume, device=device, dtype=dtype
-            )
-            model.load_state_dict(restored.state_dict(), strict=True)
-            del restored
-            optimizer.load_state_dict(saved["optimizer"])
-            scheduler.load_state_dict(saved["scheduler"])
-            start = saved["step"]
-        if stream is not None:
-            stream.validate_range(
-                start, min(args.steps, args.stop_after or args.steps), world
-            )
-        wrapped = model
-        if world > 1:
-            wrapped = torch.nn.parallel.DistributedDataParallel(
-                model,
-                device_ids=[local_rank] if device.type == "cuda" else None,
-                broadcast_buffers=False,
-            )
-        torch.manual_seed(args.seed + rank)
-        if args.resume:
-            torch.set_rng_state(saved["rng"][rank]["cpu"])
-            if device.type == "cuda":
-                torch.cuda.set_rng_state(saved["rng"][rank]["cuda"], device)
-        losses, end = [], min(args.steps, args.stop_after or args.steps)
-        if end < start:
-            raise ValueError("stop-after precedes restored step")
-        for step in range(start, end):
-            optimizer.zero_grad(set_to_none=True)
-            output = wrapped(**example(step * world + rank))
-            loss = output["loss"]
-            if not torch.isfinite(loss):
-                raise FloatingPointError("Nonfinite LinearSpec loss")
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(), 1.0, error_if_nonfinite=True
-            )
-            optimizer.step()
-            scheduler.step()
-            if stream is not None:
-                # All ranks must finish the update before any rank releases its input.
-                if world > 1:
-                    dist.barrier()
-                stream.acknowledge(step * world + rank)
-            metric = loss.detach().float()
-            if world > 1:
-                dist.all_reduce(metric)
-                metric /= world
-            losses.append(float(metric))
-            if rank == 0:
-                print(json.dumps(dict(step=step + 1, loss=losses[-1])), flush=True)
-        rng = dict(cpu=torch.get_rng_state())
-        if device.type == "cuda":
-            rng["cuda"] = torch.cuda.get_rng_state(device)
-        rngs = [rng]
-        if world > 1:
-            rngs = [None] * world
-            dist.all_gather_object(rngs, rng)
-        if rank == 0:
-            output_dir = Path(args.output_dir)
-            model.save_pretrained(output_dir)
-            torch.save(
-                dict(
-                    step=end,
-                    optimizer=optimizer.state_dict(),
-                    scheduler=scheduler.state_dict(),
-                    plan=plan,
-                    rng=rngs,
-                ),
-                output_dir / "training.pt",
-            )
-            (output_dir / "run.json").write_text(
-                json.dumps(
-                    dict(
-                        start=start, end=end, world_size=world, losses=losses, plan=plan
-                    ),
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-        if world > 1:
-            dist.barrier()
+        ExportTrainer(
+            args,
+            model,
+            backend,
+            example,
+            plan,
+            rank=rank,
+            world=world,
+            local_rank=local_rank,
+            device=device,
+            dtype=dtype,
+            source=stream,
+            parameter_groups=groups,
+        ).run()
     finally:
         if stream is not None:
             stream.close()

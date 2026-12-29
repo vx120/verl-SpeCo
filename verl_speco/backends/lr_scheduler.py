@@ -17,11 +17,6 @@ from typing import Any
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
-from verl.utils.torch_functional import (
-    get_constant_schedule_with_warmup,
-    get_cosine_schedule_with_warmup,
-)
-
 
 _RESUME_OPTIMIZER_STEPS_KEY = "_resume_optimizer_steps"
 
@@ -143,6 +138,12 @@ def build_drafter_lr_scheduler(optimizer: Optimizer, train_cfg: Any) -> LRSchedu
         else configured_warmup_steps
     )
     last_epoch = _scheduler_last_epoch(optimizer, train_cfg)
+
+    if scheduler_type in {"constant", "cosine"}:
+        from verl.utils.torch_functional import (
+            get_constant_schedule_with_warmup,
+            get_cosine_schedule_with_warmup,
+        )
 
     if scheduler_type == "constant":
         return get_constant_schedule_with_warmup(

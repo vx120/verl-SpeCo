@@ -31,6 +31,7 @@ class LinearSpecConfig:
     pointer_enabled: bool = True
     head_enabled: bool = True
     inherited_lr_scale: float = 0.1
+    inherit_target_weights: bool = True
     feature_loss_weight: float = 0.1
     dpace_alpha: float = 0.5
     format_version: int = 1
@@ -51,6 +52,8 @@ class LinearSpecConfig:
             raise ValueError("Invalid LinearSpec learning rate or feature loss weight")
         if not 0 <= self.dpace_alpha <= 1:
             raise ValueError("Invalid D-PACE alpha")
+        if type(self.inherit_target_weights) is not bool:
+            raise ValueError("inherit_target_weights must be a bool")
 
 
 def hf_config(values):
@@ -125,7 +128,12 @@ class LinearSpecModel(nn.Module):
 
     @classmethod
     def from_target(cls, target, *, target_id, **options):
-        """Copy the final GDN/GDN/GDN/attention repeat once, without aliasing."""
+        """Build the final repeat, optionally randomizing its trainable weights.
+
+        Frozen embedding/norm/head and prefix-KV interface paths always retain
+        target weights. ``inherit_target_weights=False`` ablates trainable
+        backbone inheritance while keeping exact target state reuse enabled.
+        """
         teacher = text_model(target)
         model = cls(LinearSpecConfig(teacher.config.to_dict(), target_id, **options))
         model.to(
@@ -133,10 +141,25 @@ class LinearSpecModel(nn.Module):
             dtype=teacher.embed_tokens.weight.dtype,
         )
         start, _ = layer_map(teacher.config)
-        for index, layer in enumerate(model.layers):
-            layer.load_state_dict(
-                teacher.layers[start + index].state_dict(), strict=True
-            )
+        if model.config.inherit_target_weights:
+            for index, layer in enumerate(model.layers):
+                layer.load_state_dict(
+                    teacher.layers[start + index].state_dict(), strict=True
+                )
+        else:
+            # Initialize the trainable backbone with HF's initializer, including
+            # GDN time constants and zero-centered Qwen3.5 RMSNorm weights.
+            model.layers.apply(target._init_weights)
+            # Prefix KV still lives in the teacher's frozen coordinate system.
+            # These paths are an interface requirement, not trainable inheritance.
+            last, source = model.layers[-1], teacher.layers[start + 3]
+            for destination, origin in (
+                (last.input_layernorm, source.input_layernorm),
+                (last.self_attn.k_proj, source.self_attn.k_proj),
+                (last.self_attn.v_proj, source.self_attn.v_proj),
+                (last.self_attn.k_norm, source.self_attn.k_norm),
+            ):
+                destination.load_state_dict(origin.state_dict(), strict=True)
         model.embedding.load_state_dict(teacher.embed_tokens.state_dict())
         model.norm.load_state_dict(teacher.norm.state_dict())
         model.lm_head.load_state_dict(target.lm_head.state_dict())
@@ -302,7 +325,11 @@ class LinearSpecModel(nn.Module):
         return result
 
     def parameter_groups(self, lr, weight_decay=0.01):
-        inherited = {id(p) for p in self.layers.parameters()}
+        inherited = (
+            {id(p) for p in self.layers.parameters()}
+            if self.config.inherit_target_weights
+            else set()
+        )
         groups = [
             dict(
                 params=[],

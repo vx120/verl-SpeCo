@@ -424,7 +424,7 @@ def drafter_learning_rate_metrics(optimizer):
     return metrics
 
 
-def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Optimizer:
+def build_drafter_optimizer(drafter_model: Module, drafter_train_config, *, parameter_groups=None) -> Optimizer:
     """Build the drafter optimizer based on ``drafter_train_config.optimizer``."""
     optimizer_name = (
         str(drafter_train_config.get("optimizer", "adamw") or "adamw").strip().lower()
@@ -439,6 +439,11 @@ def build_drafter_optimizer(drafter_model: Module, drafter_train_config) -> Opti
         raise ValueError(
             "Differential target_init.lr_scale currently requires optimizer=adamw"
         )
+
+    if parameter_groups is not None:
+        if optimizer_name != "adamw" or inherited_groups is not None:
+            raise ValueError("Explicit parameter groups require AdamW without target_init groups")
+        inherited_groups = parameter_groups
 
     if optimizer_name == "adamw":
         trainable_params = [
